@@ -18,10 +18,192 @@ from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 
+def feature_selection():
+    from itertools import combinations
+    from math import comb
+    from sklearn.model_selection import train_test_split
+    from sklearn.linear_model import Ridge, Lasso
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.decomposition import PCA
+    from sklearn.cross_decomposition import PLSRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.metrics import mean_absolute_error
+    st.title('Feature Selection and Regularization')
+    file = st.file_uploader('Choose a CSV file', type='csv', key='feature_file')
+    if file is None:
+        return
+    data = pd.read_csv(file)
+    numeric = data.select_dtypes(include=np.number).columns.tolist()
+    if not numeric:
+        st.error('A numeric response is required.')
+        return
+    response = st.selectbox('Response variable', numeric, index=numeric.index('Salary') if 'Salary' in numeric else 0)
+    candidates = [c for c in data if c != response]
+    predictors = st.multiselect('Candidate predictors', candidates, default=candidates)
+    seed = st.number_input('Random state', min_value=0, value=6, step=1)
+    if not predictors:
+        return
+    clean = data[[response]+predictors].replace([np.inf,-np.inf],np.nan).dropna()
+    st.write('Missing responses:', int(data[response].isna().sum()), 'Complete rows:', len(clean))
+    if len(clean) < 15:
+        st.error('At least 15 complete rows are required.')
+        return
+    Xdev, Xtest, ydev, ytest = train_test_split(clean[predictors], clean[response], test_size=.2, random_state=int(seed))
+    Xtr, Xval, ytr, yval = train_test_split(Xdev,ydev,test_size=.25,random_state=int(seed))
+    cats = Xtr.select_dtypes(exclude=np.number).columns.tolist()
+    if cats:
+        encoder = OneHotEncoder(drop='first',handle_unknown='ignore',sparse_output=False)
+        encoder.fit(Xtr[cats])
+        names = encoder.get_feature_names_out(cats)
+        def encode(frame):
+            out = frame.drop(columns=cats).copy()
+            encoded = pd.DataFrame(encoder.transform(frame[cats]),index=frame.index,columns=names)
+            for c in cats:
+                for name in names:
+                    if name.startswith(c+'_'):
+                        out[name] = encoded[name]
+            order = [n for c in predictors for n in ([c] if c not in cats else [n for n in names if n.startswith(c+'_')])]
+            return out[order]
+        Xtr,Xval,Xtest = map(encode,(Xtr,Xval,Xtest))
+    cols = list(Xtr.columns)
+    p = len(cols)
+    if not p or p >= len(Xtr) or p > 60:
+        st.error('Select fewer predictors: full OLS and backward selection require fewer encoded predictors than training rows; this workflow also caps predictors at 60.')
+        return
+    st.write('Train / validation / test:', len(Xtr),len(Xval),len(Xtest))
+    st.write('Encoded predictors:',cols)
+    cap = st.number_input('Maximum best subset size',1,min(8,p),min(8,p))
+    while cap > 0 and sum(comb(p,k) for k in range(1,cap+1)) > 170000:
+        cap -= 1
+    st.write('Effective exhaustive size cap:',cap,'Candidate subsets:',sum(comb(p,k) for k in range(1,cap+1)))
+    max_components = st.number_input('Maximum components',1,min(p,len(Xtr)-1),min(p,len(Xtr)-1))
+    rlo,rhi = st.slider('Ridge log10 alpha range',-6.0,6.0,(-3.0,4.0),.1)
+    llo,lhi = st.slider('Lasso log10 alpha range',-6.0,6.0,(-2.0,2.7),.1)
+    grid = st.number_input('Penalty grid points',2,100,36)
+    if not st.button('Run feature selection'):
+        return
+    results=[]
+    def record(name,setting,mse,model,features):
+        results.append((name,setting,mse,model,features))
+    def fit_subset(features):
+        model=LinearRegression().fit(Xtr[list(features)],ytr)
+        rss=np.sum((ytr-model.predict(Xtr[list(features)]))**2)
+        mse=mean_squared_error(yval,model.predict(Xval[list(features)]))
+        return rss,mse,model,list(features)
+    record('Mean-only',0,mean_squared_error(yval,np.full(len(yval),ytr.mean())),None,[])
+    full=fit_subset(cols)
+    record('Full OLS',p,full[1],full[2],cols)
+    paths={}
+    with st.spinner('Searching subsets and fitting models...'):
+        for method in ['Best subset','Forward','Backward']:
+            path=[]
+            selected=[] if method!='Backward' else cols.copy()
+            if method=='Backward':
+                path.append(full)
+            sizes=range(1,cap+1) if method=='Best subset' else range(1,p+1) if method=='Forward' else range(p-1,0,-1)
+            for k in sizes:
+                if method=='Best subset':
+                    options=combinations(cols,k)
+                elif method=='Forward':
+                    options=(selected+[c] for c in cols if c not in selected)
+                else:
+                    options=([c for c in selected if c!=drop] for drop in selected)
+                best=min((fit_subset(f) for f in options),key=lambda a:a[0])
+                selected=best[3]
+                path.append(best)
+            if path:
+                best=min(path,key=lambda a:a[1])
+                record(method,len(best[3]),best[1],best[2],best[3])
+                paths[method]=sorted(path,key=lambda a:len(a[3]))
+        fig,ax=plt.subplots()
+        for method,path in paths.items():
+            ax.plot([len(a[3]) for a in path],[a[1] for a in path],marker='o',label=method)
+            st.write(method,'selected predictors:',min(path,key=lambda a:a[1])[3])
+        ax.set(xlabel='Number of predictors',ylabel='Validation MSE'); ax.legend(); st.pyplot(fig); plt.close(fig)
+        for name,alphas in [('Ridge',np.logspace(rlo,rhi,int(grid))),('Lasso',np.logspace(llo,lhi,int(grid)))]:
+            models=[]; errors=[]; coefs=[]
+            for alpha in alphas:
+                estimator=Ridge(alpha=alpha) if name=='Ridge' else Lasso(alpha=alpha,max_iter=50000)
+                model=make_pipeline(StandardScaler(),estimator).fit(Xtr,ytr)
+                models.append(model); errors.append(mean_squared_error(yval,model.predict(Xval))); coefs.append(estimator.coef_)
+            i=int(np.argmin(errors)); record(name,float(alphas[i]),errors[i],models[i],cols)
+            st.subheader(name)
+            st.write('Selected alpha:',alphas[i])
+            if name=='Lasso':
+                st.write('Retained predictors:',[c for c,b in zip(cols,coefs[i]) if b!=0])
+            fig,ax=plt.subplots(); ax.plot(alphas,coefs); ax.set(xscale='log',xlabel='Alpha',ylabel='Standardized coefficients'); st.pyplot(fig); plt.close(fig)
+            fig,ax=plt.subplots(); ax.plot(alphas,errors); ax.set(xscale='log',xlabel='Alpha',ylabel='Validation MSE'); st.pyplot(fig); plt.close(fig)
+        fig,ax=plt.subplots()
+        for name in ['PCR','PLS']:
+            models=[]; errors=[]
+            for k in range(1,int(max_components)+1):
+                model=make_pipeline(StandardScaler(),PCA(n_components=k),LinearRegression()) if name=='PCR' else make_pipeline(StandardScaler(),PLSRegression(n_components=k,scale=False))
+                model.fit(Xtr,ytr); models.append(model); errors.append(mean_squared_error(yval,model.predict(Xval)))
+            i=int(np.argmin(errors)); record(name,i+1,errors[i],models[i],cols)
+            ax.plot(range(1,int(max_components)+1),errors,label=name,marker='o')
+            weights=models[i].named_steps['pca'].components_.T if name=='PCR' else models[i].named_steps['plsregression'].x_weights_
+            st.write(name,'selected components:',i+1,'Component weights:')
+            st.dataframe(pd.DataFrame(weights,index=cols,columns=[f'Component {j+1}' for j in range(i+1)]))
+        ax.set(xlabel='Components',ylabel='Validation MSE'); ax.legend(); st.pyplot(fig); plt.close(fig)
+    table=pd.DataFrame([(n,s,e,np.sqrt(e)) for n,s,e,m,f in results],columns=['Method','Setting','Validation MSE','Validation RMSE']).sort_values('Validation MSE')
+    st.dataframe(table)
+    name,setting,error,model,features=min(results,key=lambda a:a[2])
+    pred=np.full(len(ytest),ytr.mean()) if model is None else np.asarray(model.predict(Xtest[features])).ravel()
+    st.success(f'Selected model: {name}')
+    st.write('Test RMSE:',np.sqrt(mean_squared_error(ytest,pred)),'Test MAE:',mean_absolute_error(ytest,pred),'Test R²:',r2_score(ytest,pred))
+    fig,ax=plt.subplots(); ax.scatter(ytest,pred); lo=min(ytest.min(),pred.min()); hi=max(ytest.max(),pred.max()); ax.plot([lo,hi],[lo,hi],'--'); ax.set(xlabel='Observed',ylabel='Predicted'); st.pyplot(fig); plt.close(fig)
+
+
+def regularized_classification():
+    from sklearn.model_selection import train_test_split
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.pipeline import make_pipeline
+    from sklearn.metrics import roc_auc_score,confusion_matrix
+    st.title('Logistic Regression: L2 Regularization')
+    file=st.file_uploader('Choose a CSV file',type='csv',key='regularized_file')
+    if file is None:
+        return
+    data=pd.read_csv(file)
+    responses=[c for c in data if data[c].nunique()==2]
+    if not responses:
+        st.warning('A binary response is required.'); return
+    response=st.selectbox('Response',responses,index=responses.index('default') if 'default' in responses else 0)
+    positive=st.selectbox('Positive class',sorted(data[response].dropna().astype(str).unique()),index=1)
+    numeric=[c for c in data.select_dtypes(include=np.number) if c!=response]
+    predictors=st.multiselect('Predictors',numeric,default=[c for c in numeric if c.lower() in ['balance','income']])
+    seed=st.number_input('Random state',min_value=0,value=7,step=1)
+    threshold=st.slider('Decision threshold',0.,1.,.5,.01)
+    C=st.number_input('L2 C (inverse penalty strength)',min_value=.000001,value=1.)
+    if not predictors:
+        return
+    clean=data[[response]+predictors].replace([np.inf,-np.inf],np.nan).dropna()
+    X=clean[predictors]; y=(clean[response].astype(str)==positive).astype(int)
+    try:
+        Xdev,Xtest,ydev,ytest=train_test_split(X,y,test_size=.2,random_state=int(seed),stratify=y)
+        Xtr,Xval,ytr,yval=train_test_split(Xdev,ydev,test_size=.25,random_state=int(seed),stratify=ydev)
+        st.write('Train / validation / test:',len(Xtr),len(Xval),len(Xtest))
+        rows=[]
+        for name,est in [('Logistic baseline',LogisticRegression(penalty=None,max_iter=5000)),('L2 logistic',LogisticRegression(C=C,max_iter=5000))]:
+            model=make_pipeline(StandardScaler(),est).fit(Xtr,ytr)
+            prob=model.predict_proba(Xval)[:,1]
+            rows.append([name,roc_auc_score(yval,prob)])
+            st.write(name,'validation confusion matrix (threshold',threshold,')')
+            st.dataframe(pd.DataFrame(confusion_matrix(yval,prob>=threshold,labels=[0,1]),index=['Actual negative','Actual positive'],columns=['Predicted negative','Predicted positive']))
+        st.dataframe(pd.DataFrame(rows,columns=['Method','Validation ROC AUC']))
+        st.write('L2 penalizes large coefficients. Scaling and fitting use training data only; test data remain held out.')
+    except ValueError as e:
+        st.error(str(e))
+
+
 #set page settings
 st.set_page_config(page_title="Regression Explorer", layout="centered")
 analysis_type = st.selectbox("Analysis type", ["Regression", "Classification"])
 if analysis_type == "Regression":
+    regression_mode = st.selectbox("Regression analysis", ["Regression Explorer", "Feature Selection and Regularization"])
+    if regression_mode == "Feature Selection and Regularization":
+        feature_selection()
+        st.stop()
     st.title("Regression Explorer")
     st.write("Upload a CSV to begin your analysis.")
 
@@ -850,7 +1032,10 @@ else:
     from sklearn.model_selection import train_test_split
     from sklearn.metrics import confusion_matrix, accuracy_score, recall_score, precision_score, roc_curve, roc_auc_score
     from scipy.special import expit
-    classification_mode = st.selectbox("Classification analysis", ["Single model (Classification 1)", "Compare models (Classification 2)"])
+    classification_mode = st.selectbox("Classification analysis", ["Single model (Classification 1)", "Compare models (Classification 2)", "Regularized logistic regression"])
+    if classification_mode == "Regularized logistic regression":
+        regularized_classification()
+        st.stop()
     if classification_mode == "Compare models (Classification 2)":
         from sklearn.discriminant_analysis import QuadraticDiscriminantAnalysis as QDA
         from sklearn.naive_bayes import GaussianNB
