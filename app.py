@@ -18,6 +18,55 @@ from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 
+def shared_split(data, seed=1, strata=None):
+    from sklearn.model_selection import train_test_split
+    labels = data[strata].astype(str) if strata else None
+    dev, test = train_test_split(data.index, test_size=.2, random_state=seed, stratify=labels)
+    train, val = train_test_split(dev, test_size=.25, random_state=seed, stratify=labels.loc[dev] if strata else None)
+    return train, val, test
+
+
+def exam_data(data):
+    if 'HighDemand' not in data or 'DailyRides' not in data:
+        return False
+    if data.isna().any().any() or data.select_dtypes(include=np.number).isin([np.inf,-np.inf]).any().any():
+        st.error('Exam mode requires complete finite data to preserve identical rows.')
+        st.stop()
+    if not data.HighDemand.astype(str).eq(np.where(data.DailyRides>=350,'Yes','No')).all():
+        st.error('HighDemand must match DailyRides >= 350 (Yes/No).')
+        st.stop()
+    return True
+
+
+def explore_exam():
+    st.title('Explore training data')
+    file=st.file_uploader('Choose a CSV file',type='csv',key='exam_eda')
+    if file is None: return
+    data=pd.read_csv(file)
+    if not exam_data(data):
+        st.error('Include DailyRides and HighDemand.'); return
+    tr,va,te=shared_split(data,1,'HighDemand')
+    train=data.loc[tr]
+    st.write('Stratified by HighDemand; random state 1; test first (20%), then validation (25% of remaining rows).')
+    st.write('Training / validation / test:',len(tr),len(va),len(te))
+    st.dataframe(pd.DataFrame({'Count':train.HighDemand.value_counts(),'Proportion':train.HighDemand.value_counts(normalize=True)}))
+    st.dataframe(train.DailyRides.describe())
+    numeric=[c for c in train.select_dtypes(include=np.number) if c not in ['DailyRides','HighDemand']]
+    pool=st.multiselect('Quantitative predictors for correlations',numeric,default=numeric)
+    fig,ax=plt.subplots(); ax.hist(train.DailyRides,bins=20,edgecolor='black'); ax.set(xlabel='DailyRides',ylabel='Count'); st.pyplot(fig); plt.close(fig)
+    for j in range(2):
+        x=st.selectbox('Predictor for DailyRides scatterplot',numeric,index=min(j,len(numeric)-1),key=f'eda{j}')
+        fig,ax=plt.subplots(); ax.scatter(train[x],train.DailyRides,alpha=.5); ax.set(xlabel=x,ylabel='DailyRides'); st.pyplot(fig); plt.close(fig)
+    a=st.selectbox('Class scatterplot x',numeric); b=st.selectbox('Class scatterplot y',[c for c in numeric if c!=a])
+    fig,ax=plt.subplots()
+    for label,g in train.groupby('HighDemand'): ax.scatter(g[a],g[b],alpha=.5,label=label)
+    ax.set(xlabel=a,ylabel=b); ax.legend(); st.pyplot(fig); plt.close(fig)
+    if pool:
+        corr=train[pool].corr(); st.dataframe(corr)
+        fig,ax=plt.subplots(figsize=(10,8)); im=ax.imshow(corr,vmin=-1,vmax=1,cmap='coolwarm'); ax.set_xticks(range(len(pool)),pool,rotation=90); ax.set_yticks(range(len(pool)),pool); fig.colorbar(im); fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+    st.download_button('Download split row assignments',pd.DataFrame({'Row':list(tr)+list(va)+list(te),'Split':['Training']*len(tr)+['Validation']*len(va)+['Test']*len(te)}).sort_values('Row').to_csv(index=False),'split.csv')
+
+
 def feature_selection():
     from itertools import combinations
     from math import comb
@@ -38,9 +87,10 @@ def feature_selection():
         st.error('A numeric response is required.')
         return
     response = st.selectbox('Response variable', numeric, index=numeric.index('Salary') if 'Salary' in numeric else 0)
-    candidates = [c for c in data if c != response]
+    exam = exam_data(data)
+    candidates = [c for c in data if c != response and (not exam or c not in ['DailyRides','HighDemand'])]
     predictors = st.multiselect('Candidate predictors', candidates, default=candidates)
-    seed = st.number_input('Random state', min_value=0, value=6, step=1)
+    seed = st.number_input('Random state', min_value=0, value=1 if exam else 6, step=1, disabled=exam)
     if not predictors:
         return
     clean = data[[response]+predictors].replace([np.inf,-np.inf],np.nan).dropna()
@@ -48,8 +98,9 @@ def feature_selection():
     if len(clean) < 15:
         st.error('At least 15 complete rows are required.')
         return
-    Xdev, Xtest, ydev, ytest = train_test_split(clean[predictors], clean[response], test_size=.2, random_state=int(seed))
-    Xtr, Xval, ytr, yval = train_test_split(Xdev,ydev,test_size=.25,random_state=int(seed))
+    tr,va,te=shared_split(data if exam else clean,int(seed),'HighDemand' if exam else None)
+    Xtr,Xval,Xtest=[clean.loc[idx,predictors] for idx in (tr,va,te)]
+    ytr,yval,ytest=[clean.loc[idx,response] for idx in (tr,va,te)]
     cats = Xtr.select_dtypes(exclude=np.number).columns.tolist()
     if cats:
         encoder = OneHotEncoder(drop='first',handle_unknown='ignore',sparse_output=False)
@@ -72,15 +123,17 @@ def feature_selection():
         return
     st.write('Train / validation / test:', len(Xtr),len(Xval),len(Xtest))
     st.write('Encoded predictors:',cols)
-    cap = st.number_input('Maximum best subset size',1,min(8,p),min(8,p))
-    while cap > 0 and sum(comb(p,k) for k in range(1,cap+1)) > 170000:
+    subset_pool=st.multiselect('Best subset predictor pool (maximum 8)',cols,default=cols[:8],max_selections=8)
+    if not subset_pool: return
+    cap=len(subset_pool)
+    while cap > 0 and sum(comb(len(subset_pool),k) for k in range(1,cap+1)) > 170000:
         cap -= 1
-    st.write('Effective exhaustive size cap:',cap,'Candidate subsets:',sum(comb(p,k) for k in range(1,cap+1)))
+    st.write('Effective exhaustive size cap:',cap,'Candidate subsets:',sum(comb(len(subset_pool),k) for k in range(1,cap+1)))
     max_components = st.number_input('Maximum components',1,min(p,len(Xtr)-1),min(p,len(Xtr)-1))
     rlo,rhi = st.slider('Ridge log10 alpha range',-6.0,6.0,(-3.0,4.0),.1)
     llo,lhi = st.slider('Lasso log10 alpha range',-6.0,6.0,(-2.0,2.7),.1)
     grid = st.number_input('Penalty grid points',2,100,36)
-    if not st.button('Run feature selection'):
+    if not st.checkbox('Run feature selection (keep checked to inspect results)'):
         return
     results=[]
     def record(name,setting,mse,model,features):
@@ -103,7 +156,7 @@ def feature_selection():
             sizes=range(1,cap+1) if method=='Best subset' else range(1,p+1) if method=='Forward' else range(p-1,0,-1)
             for k in sizes:
                 if method=='Best subset':
-                    options=combinations(cols,k)
+                    options=combinations(subset_pool,k)
                 elif method=='Forward':
                     options=(selected+[c] for c in cols if c not in selected)
                 else:
@@ -117,9 +170,14 @@ def feature_selection():
                 paths[method]=sorted(path,key=lambda a:len(a[3]))
         fig,ax=plt.subplots()
         for method,path in paths.items():
-            ax.plot([len(a[3]) for a in path],[a[1] for a in path],marker='o',label=method)
+            ax.plot([len(a[3]) for a in path],[np.sqrt(a[1]) for a in path],marker='o',label=method)
             st.write(method,'selected predictors:',min(path,key=lambda a:a[1])[3])
-        ax.set(xlabel='Number of predictors',ylabel='Validation MSE'); ax.legend(); st.pyplot(fig); plt.close(fig)
+        ax.set(xlabel='Number of predictors',ylabel='Validation RMSE'); ax.legend(); st.pyplot(fig); plt.close(fig)
+        fig,ax=plt.subplots()
+        for method,path in paths.items():
+            ax.plot([len(a[3]) for a in path],[a[0] for a in path],marker='o',label=method)
+            st.dataframe(pd.DataFrame([(len(a[3]),a[0],np.sqrt(a[1]),', '.join(a[3])) for a in path],columns=['Size','Training RSS','Validation RMSE','Predictors']))
+        ax.set(xlabel='Number of predictors',ylabel='Training RSS'); ax.legend(); st.pyplot(fig); plt.close(fig)
         for name,alphas in [('Ridge',np.logspace(rlo,rhi,int(grid))),('Lasso',np.logspace(llo,lhi,int(grid)))]:
             models=[]; errors=[]; coefs=[]
             for alpha in alphas:
@@ -130,9 +188,9 @@ def feature_selection():
             st.subheader(name)
             st.write('Selected alpha:',alphas[i])
             if name=='Lasso':
-                st.write('Retained predictors:',[c for c,b in zip(cols,coefs[i]) if b!=0])
+                st.write('Retained predictors:',[c for c,b in zip(cols,coefs[i]) if b!=0]); st.write('Zero slopes:',[c for c,b in zip(cols,coefs[i]) if b==0])
             fig,ax=plt.subplots(); ax.plot(alphas,coefs); ax.set(xscale='log',xlabel='Alpha',ylabel='Standardized coefficients'); st.pyplot(fig); plt.close(fig)
-            fig,ax=plt.subplots(); ax.plot(alphas,errors); ax.set(xscale='log',xlabel='Alpha',ylabel='Validation MSE'); st.pyplot(fig); plt.close(fig)
+            fig,ax=plt.subplots(); ax.plot(alphas,np.sqrt(errors)); ax.set(xscale='log',xlabel='Alpha',ylabel='Validation RMSE'); st.pyplot(fig); plt.close(fig)
         fig,ax=plt.subplots()
         for name in ['PCR','PLS']:
             models=[]; errors=[]
@@ -140,16 +198,20 @@ def feature_selection():
                 model=make_pipeline(StandardScaler(),PCA(n_components=k),LinearRegression()) if name=='PCR' else make_pipeline(StandardScaler(),PLSRegression(n_components=k,scale=False))
                 model.fit(Xtr,ytr); models.append(model); errors.append(mean_squared_error(yval,model.predict(Xval)))
             i=int(np.argmin(errors)); record(name,i+1,errors[i],models[i],cols)
-            ax.plot(range(1,int(max_components)+1),errors,label=name,marker='o')
+            ax.plot(range(1,int(max_components)+1),np.sqrt(errors),label=name,marker='o'); st.dataframe(pd.DataFrame({'Components':range(1,int(max_components)+1),'Validation RMSE':np.sqrt(errors)}))
             weights=models[i].named_steps['pca'].components_.T if name=='PCR' else models[i].named_steps['plsregression'].x_weights_
             st.write(name,'selected components:',i+1,'Component weights:')
             st.dataframe(pd.DataFrame(weights,index=cols,columns=[f'Component {j+1}' for j in range(i+1)]))
-        ax.set(xlabel='Components',ylabel='Validation MSE'); ax.legend(); st.pyplot(fig); plt.close(fig)
+        ax.set(xlabel='Components',ylabel='Validation RMSE'); ax.legend(); st.pyplot(fig); plt.close(fig)
     table=pd.DataFrame([(n,s,e,np.sqrt(e)) for n,s,e,m,f in results],columns=['Method','Setting','Validation MSE','Validation RMSE']).sort_values('Validation MSE')
     st.dataframe(table)
-    name,setting,error,model,features=min(results,key=lambda a:a[2])
+    fitted=[a for a in results if a[3] is not None]
+    choice=st.selectbox('Final fitted regression model',[a[0] for a in fitted],index=int(np.argmin([a[2] for a in fitted])))
+    name,setting,error,model,features=next(a for a in fitted if a[0]==choice)
+    if not st.button('Freeze and evaluate regression on test set'): return
     pred=np.full(len(ytest),ytr.mean()) if model is None else np.asarray(model.predict(Xtest[features])).ravel()
     st.success(f'Selected model: {name}')
+    st.dataframe(pd.DataFrame({'CSV row index':ytest.index,'Observed':ytest.to_numpy(),'Predicted':pred}))
     st.write('Test RMSE:',np.sqrt(mean_squared_error(ytest,pred)),'Test MAE:',mean_absolute_error(ytest,pred),'Test R²:',r2_score(ytest,pred))
     fig,ax=plt.subplots(); ax.scatter(ytest,pred); lo=min(ytest.min(),pred.min()); hi=max(ytest.max(),pred.max()); ax.plot([lo,hi],[lo,hi],'--'); ax.set(xlabel='Observed',ylabel='Predicted'); st.pyplot(fig); plt.close(fig)
 
@@ -198,7 +260,10 @@ def regularized_classification():
 
 #set page settings
 st.set_page_config(page_title="Regression Explorer", layout="centered")
-analysis_type = st.selectbox("Analysis type", ["Regression", "Classification"])
+analysis_type = st.selectbox("Analysis type", ["Regression", "Classification", "Explore training data"])
+if analysis_type == "Explore training data":
+    explore_exam()
+    st.stop()
 if analysis_type == "Regression":
     regression_mode = st.selectbox("Regression analysis", ["Regression Explorer", "Feature Selection and Regularization"])
     if regression_mode == "Feature Selection and Regularization":
@@ -1056,11 +1121,12 @@ else:
         if not responses:
             st.warning("A binary response is required.")
             st.stop()
-        response = st.selectbox("Response variable", responses)
+        exam=exam_data(data)
+        response = st.selectbox("Response variable", responses,index=responses.index("HighDemand") if exam else 0)
         positive = st.selectbox("Positive class", sorted(data[response].dropna().astype(str).unique()), index=1)
-        predictors = st.multiselect("Numerical predictors", [c for c in data.select_dtypes(include=np.number).columns if c != response])
+        predictors = st.multiselect("Numerical predictors", [c for c in data.select_dtypes(include=np.number).columns if c != response and (not exam or c not in ["DailyRides","HighDemand"])])
         divisor = st.number_input("Divide predictors by (use 1000 for Default dollars)", min_value=0.000001, value=1.0)
-        seed = st.number_input("Random state", min_value=0, value=7, step=1)
+        seed = st.number_input("Random state", min_value=0, value=1 if exam else 7, step=1, disabled=exam)
         if not predictors:
             st.stop()
         clean = data[[response]+predictors].replace([np.inf,-np.inf],np.nan).dropna()
@@ -1071,8 +1137,9 @@ else:
             st.stop()
         negative = next(c for c in y.unique() if c != positive)
         try:
-            Xdev, Xtest, ydev, ytest = train_test_split(X,y,test_size=0.20,random_state=int(seed),stratify=y)
-            Xtr, Xval, ytr, yval = train_test_split(Xdev,ydev,test_size=0.25,random_state=int(seed),stratify=ydev)
+            tr,va,te=shared_split(data if exam else clean,int(seed),"HighDemand" if exam else response)
+            Xtr,Xval,Xtest=[X.loc[idx] for idx in (tr,va,te)]
+            ytr,yval,ytest=[y.loc[idx] for idx in (tr,va,te)]
         except ValueError as e:
             st.error(str(e))
             st.stop()
@@ -1106,7 +1173,7 @@ else:
             pred = np.where(p>t,positive,negative)
             tn,fp,fn,tp = confusion_matrix(actual,pred,labels=[negative,positive]).ravel()
             return {"Method":name,"Threshold":t,"TN":tn,"FP":fp,"FN":fn,"TP":tp,"Accuracy":(tn+tp)/len(actual),"Error":(fp+fn)/len(actual),"Sensitivity":tp/(tp+fn),"Specificity":tn/(tn+fp),"FPR":fp/(tn+fp),"Precision":tp/(tp+fp) if tp+fp else np.nan}
-        majority = ytr.mode().iloc[0]
+        majority = "No" if exam else ytr.mode().iloc[0]
         st.write("Majority-class benchmark:")
         st.dataframe(pd.DataFrame([metrics("Always "+majority,.5,yval,np.full(len(yval),float(majority==positive)))]))
         candidates = {}
@@ -1232,6 +1299,10 @@ else:
             pt = final.predict_proba(Xtest)[:,list(final.classes_).index(positive)]
             st.dataframe(pd.DataFrame([metrics(chosen,cutoff,ytest,pt)]))
             st.write("Test AUC:",roc_auc_score(ytest==positive,pt))
+            st.dataframe(pd.DataFrame({'CSV row index':ytest.index,'Observed':ytest.to_numpy(),'Probability':pt,'Predicted':np.where(pt>cutoff,positive,negative)}))
+            fpr,tpr,_=roc_curve(ytest==positive,pt)
+            m=metrics(chosen,cutoff,ytest,pt)
+            fig,ax=plt.subplots(); ax.plot(fpr,tpr); ax.plot([0,1],[0,1],'--'); ax.scatter(m['FPR'],m['Sensitivity'],label=f'Cutoff {cutoff}'); ax.set(xlabel='False positive rate',ylabel='Sensitivity'); ax.legend(); st.pyplot(fig); plt.close(fig)
         st.stop()
     st.title("Classification Explorer")
     file = st.file_uploader("Choose a CSV file", type="csv", key="classification_file")
