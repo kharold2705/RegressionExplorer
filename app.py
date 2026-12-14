@@ -26,13 +26,21 @@ def shared_split(data, seed=1, strata=None):
     return train, val, test
 
 
+def exam_targets(data):
+    for pair in [('SalePrice_USD', 'UnderContract30'), ('DailyRides', 'HighDemand')]:
+        if all(c in data for c in pair):
+            return pair
+    return ()
+
+
 def exam_data(data):
-    if 'HighDemand' not in data or 'DailyRides' not in data:
+    targets = exam_targets(data)
+    if not targets:
         return False
     if data.isna().any().any() or data.select_dtypes(include=np.number).isin([np.inf,-np.inf]).any().any():
         st.error('Exam mode requires complete finite data to preserve identical rows.')
         st.stop()
-    if not data.HighDemand.astype(str).eq(np.where(data.DailyRides>=350,'Yes','No')).all():
+    if targets == ('DailyRides', 'HighDemand') and not data.HighDemand.astype(str).eq(np.where(data.DailyRides>=350,'Yes','No')).all():
         st.error('HighDemand must match DailyRides >= 350 (Yes/No).')
         st.stop()
     return True
@@ -43,27 +51,44 @@ def explore_exam():
     file=st.file_uploader('Choose a CSV file',type='csv',key='exam_eda')
     if file is None: return
     data=pd.read_csv(file)
-    if not exam_data(data):
-        st.error('Include DailyRides and HighDemand.'); return
-    tr,va,te=shared_split(data,1,'HighDemand')
+    numeric=data.select_dtypes(include=np.number).columns.tolist()
+    binary=[c for c in data if data[c].nunique()==2]
+    if not numeric or not binary:
+        st.error('A numeric and a binary response are required.'); return
+    targets=exam_targets(data)
+    response=st.selectbox('Quantitative response',numeric,index=numeric.index(targets[0]) if targets else 0)
+    options=[c for c in binary if c!=response]
+    if not options: return
+    category=st.selectbox('Categorical response',options,index=options.index(targets[1]) if targets else 0)
+    if exam_data(data):
+        strata=targets[1]
+    else:
+        strata=category
+    seed=st.number_input('Random state',min_value=0,value=1,step=1,disabled=bool(targets))
+    tr,va,te=shared_split(data,int(seed),strata)
     train=data.loc[tr]
-    st.write('Stratified by HighDemand; random state 1; test first (20%), then validation (25% of remaining rows).')
+    st.write(f'Stratified by {strata}; random state {seed}; test first (20%), then validation (25% of remaining rows).')
     st.write('Training / validation / test:',len(tr),len(va),len(te))
-    st.dataframe(pd.DataFrame({'Count':train.HighDemand.value_counts(),'Proportion':train.HighDemand.value_counts(normalize=True)}))
-    st.dataframe(train.DailyRides.describe())
-    numeric=[c for c in train.select_dtypes(include=np.number) if c not in ['DailyRides','HighDemand']]
+    st.dataframe(pd.DataFrame({'Count':train[category].value_counts(),'Proportion':train[category].value_counts(normalize=True)}))
+    st.dataframe(train[response].describe())
+    st.dataframe(train.describe(include='all').T)
+    st.dataframe(train.isna().sum())
+    numeric=[c for c in numeric if c not in {response,category,*targets}]
     pool=st.multiselect('Quantitative predictors for correlations',numeric,default=numeric)
-    fig,ax=plt.subplots(); ax.hist(train.DailyRides,bins=20,edgecolor='black'); ax.set(xlabel='DailyRides',ylabel='Count'); st.pyplot(fig); plt.close(fig)
-    for j in range(2):
-        x=st.selectbox('Predictor for DailyRides scatterplot',numeric,index=min(j,len(numeric)-1),key=f'eda{j}')
-        fig,ax=plt.subplots(); ax.scatter(train[x],train.DailyRides,alpha=.5); ax.set(xlabel=x,ylabel='DailyRides'); st.pyplot(fig); plt.close(fig)
-    a=st.selectbox('Class scatterplot x',numeric); b=st.selectbox('Class scatterplot y',[c for c in numeric if c!=a])
-    fig,ax=plt.subplots()
-    for label,g in train.groupby('HighDemand'): ax.scatter(g[a],g[b],alpha=.5,label=label)
-    ax.set(xlabel=a,ylabel=b); ax.legend(); st.pyplot(fig); plt.close(fig)
+    fig,ax=plt.subplots(); ax.hist(train[response],bins=20,edgecolor='black'); ax.set(xlabel=response,ylabel='Count'); st.pyplot(fig); plt.close(fig)
+    if numeric:
+        for j in range(2):
+            x=st.selectbox(f'Predictor for {response} scatterplot',numeric,index=min(j,len(numeric)-1),key=f'eda{j}')
+            fig,ax=plt.subplots(); ax.scatter(train[x],train[response],alpha=.5); ax.set(xlabel=x,ylabel=response); st.pyplot(fig); plt.close(fig)
+    if len(numeric)>=2:
+        a=st.selectbox('Class scatterplot x',numeric); b=st.selectbox('Class scatterplot y',[c for c in numeric if c!=a])
+        fig,ax=plt.subplots()
+        for label,g in train.groupby(category): ax.scatter(g[a],g[b],alpha=.5,label=label)
+        ax.set(xlabel=a,ylabel=b); ax.legend(); st.pyplot(fig); plt.close(fig)
     if pool:
-        corr=train[pool].corr(); st.dataframe(corr)
-        fig,ax=plt.subplots(figsize=(10,8)); im=ax.imshow(corr,vmin=-1,vmax=1,cmap='coolwarm'); ax.set_xticks(range(len(pool)),pool,rotation=90); ax.set_yticks(range(len(pool)),pool); fig.colorbar(im); fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+        cols=pool+[response]
+        corr=train[cols].corr(); st.dataframe(corr)
+        fig,ax=plt.subplots(figsize=(10,8)); im=ax.imshow(corr,vmin=-1,vmax=1,cmap='coolwarm'); ax.set_xticks(range(len(cols)),cols,rotation=90); ax.set_yticks(range(len(cols)),cols); fig.colorbar(im); fig.tight_layout(); st.pyplot(fig); plt.close(fig)
     st.download_button('Download split row assignments',pd.DataFrame({'Row':list(tr)+list(va)+list(te),'Split':['Training']*len(tr)+['Validation']*len(va)+['Test']*len(te)}).sort_values('Row').to_csv(index=False),'split.csv')
 
 
@@ -86,10 +111,10 @@ def feature_selection():
     if not numeric:
         st.error('A numeric response is required.')
         return
-    response = st.selectbox('Response variable', numeric, index=numeric.index('Salary') if 'Salary' in numeric else 0)
+    response = st.selectbox('Response variable', numeric, index=numeric.index(exam_targets(data)[0]) if exam_targets(data) else numeric.index('Salary') if 'Salary' in numeric else 0)
     exam = exam_data(data)
-    candidates = [c for c in data if c != response and (not exam or c not in ['DailyRides','HighDemand'])]
-    predictors = st.multiselect('Candidate predictors', candidates, default=candidates)
+    candidates = [c for c in data if c != response and (not exam or c not in exam_targets(data))]
+    predictors = st.multiselect('Candidate predictors', candidates, default=[c for c in candidates if c != 'ListingDate'])
     seed = st.number_input('Random state', min_value=0, value=1 if exam else 6, step=1, disabled=exam)
     if not predictors:
         return
@@ -98,7 +123,7 @@ def feature_selection():
     if len(clean) < 15:
         st.error('At least 15 complete rows are required.')
         return
-    tr,va,te=shared_split(data if exam else clean,int(seed),'HighDemand' if exam else None)
+    tr,va,te=shared_split(data if exam else clean,int(seed),exam_targets(data)[1] if exam else None)
     Xtr,Xval,Xtest=[clean.loc[idx,predictors] for idx in (tr,va,te)]
     ytr,yval,ytest=[clean.loc[idx,response] for idx in (tr,va,te)]
     cats = Xtr.select_dtypes(exclude=np.number).columns.tolist()
@@ -133,6 +158,8 @@ def feature_selection():
     rlo,rhi = st.slider('Ridge log10 alpha range',-6.0,6.0,(-3.0,4.0),.1)
     llo,lhi = st.slider('Lasso log10 alpha range',-6.0,6.0,(-2.0,2.7),.1)
     grid = st.number_input('Penalty grid points',2,100,36)
+    poly_cols=st.multiselect('Optional predictors to expand with polynomial terms',cols,default=[])
+    poly_degree=st.slider('Polynomial degree',2,3,2)
     if not st.checkbox('Run feature selection (keep checked to inspect results)'):
         return
     results=[]
@@ -146,6 +173,11 @@ def feature_selection():
     record('Mean-only',0,mean_squared_error(yval,np.full(len(yval),ytr.mean())),None,[])
     full=fit_subset(cols)
     record('Full OLS',p,full[1],full[2],cols)
+    if poly_cols:
+        other=[c for c in cols if c not in poly_cols]
+        transform=ColumnTransformer([('poly',PolynomialFeatures(degree=poly_degree,include_bias=False),poly_cols),('other','passthrough',other)])
+        model=make_pipeline(transform,LinearRegression()).fit(Xtr,ytr)
+        record('Polynomial',poly_degree,mean_squared_error(yval,model.predict(Xval)),model,cols)
     paths={}
     with st.spinner('Searching subsets and fitting models...'):
         for method in ['Best subset','Forward','Backward']:
@@ -232,7 +264,7 @@ def regularized_classification():
         st.warning('A binary response is required.'); return
     response=st.selectbox('Response',responses,index=responses.index('default') if 'default' in responses else 0)
     positive=st.selectbox('Positive class',sorted(data[response].dropna().astype(str).unique()),index=1)
-    numeric=[c for c in data.select_dtypes(include=np.number) if c!=response]
+    numeric=[c for c in data.select_dtypes(include=np.number) if c!=response and c not in exam_targets(data)]
     predictors=st.multiselect('Predictors',numeric,default=[c for c in numeric if c.lower() in ['balance','income']])
     seed=st.number_input('Random state',min_value=0,value=7,step=1)
     threshold=st.slider('Decision threshold',0.,1.,.5,.01)
@@ -258,9 +290,151 @@ def regularized_classification():
         st.error(str(e))
 
 
+def tree_workflow():
+    from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor, plot_tree, export_text
+    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor, GradientBoostingClassifier, GradientBoostingRegressor
+    from sklearn.metrics import accuracy_score, confusion_matrix, roc_auc_score, roc_curve, log_loss, mean_absolute_error
+    st.title('Tree-based algorithms')
+    file = st.file_uploader('Choose a CSV file', type='csv', key='tree_file')
+    if file is None:
+        return
+    data = pd.read_csv(file)
+    if 'Sales' in data and 'High' not in data:
+        data['High'] = np.where(data.Sales > 8, 'Yes', 'No')
+    targets = exam_targets(data) or (('Sales','High') if {'Sales','High'}.issubset(data.columns) else ())
+    classification = st.radio('Prediction task', ['Regression','Classification'], key='tree_task') == 'Classification'
+    numeric = list(data.select_dtypes(include=np.number).columns)
+    choices = [c for c in data if data[c].nunique()==2] if classification else numeric
+    if not choices:
+        st.warning('No suitable response columns.'); return
+    default = targets[int(classification)] if targets else choices[0]
+    response = st.selectbox('Response', choices, index=choices.index(default) if default in choices else 0, key='tree_response')
+    excluded = set(targets) | {response}
+    available = [c for c in data if c not in excluded]
+    predictors = st.multiselect('Predictors', available, default=available, key='tree_predictors')
+    if targets: st.caption('Both linked response columns are excluded to prevent leakage.')
+    if not predictors: return
+    strata = st.selectbox('Stratify split by', [None]+[c for c in data if data[c].nunique()==2], index=([None]+[c for c in data if data[c].nunique()==2]).index(targets[1]) if targets else 0, key='tree_strata')
+    if classification and strata is None: strata=response
+    seed = int(st.number_input('Random state', min_value=0, value=8 if targets==('Sales','High') else 1, key='tree_seed'))
+    cols = list(dict.fromkeys(predictors+[response]+([strata] if strata else [])))
+    data = data.dropna(subset=cols).reset_index(drop=True)
+    if data[predictors].select_dtypes(include=np.number).isin([np.inf,-np.inf]).any().any():
+        st.error('Predictors must be finite.'); return
+    y = data[response].astype(str) if classification else data[response]
+    positive = st.selectbox('Positive class', sorted(y.unique()), index=1, key='tree_positive') if classification else None
+    depth = int(st.number_input('Shallow tree depth',1,20,2,key='tree_depth'))
+    criterion = st.selectbox('Classification impurity',['gini','entropy'],key='tree_criterion') if classification else 'squared_error'
+    B = int(st.number_input('Forest trees',10,1000,300,key='tree_B'))
+    boost_depth = int(st.number_input('Boosting depth',1,10,2,key='tree_bd'))
+    boost_B = int(st.number_input('Maximum boosting stages',10,1000,200 if classification else 500,key='tree_bb'))
+    rate = float(st.number_input('Boosting learning rate',.001,1.,.05 if classification else .10,key='tree_rate'))
+    try:
+        tr, va, te = shared_split(data,seed,strata)
+    except ValueError as e:
+        st.error(str(e)); return
+    raw = data[predictors]
+    Xtr = pd.get_dummies(raw.loc[tr],dtype=int)
+    Xva = pd.get_dummies(raw.loc[va],dtype=int).reindex(columns=Xtr.columns,fill_value=0)
+    Xte = pd.get_dummies(raw.loc[te],dtype=int).reindex(columns=Xtr.columns,fill_value=0)
+    yt,yv,ys = y.loc[tr],y.loc[va],y.loc[te]
+    p = Xtr.shape[1]
+    m = int(st.number_input('Forest candidate predictors per split (m)',1,p,max(1,int(np.sqrt(p))),key='tree_m'))
+    st.write('Training / validation / test:',len(tr),len(va),len(te),'| Encoded predictors:',p)
+    st.caption('Unseen categorical levels are encoded as all zeros for that variable. No standardization is needed.')
+    @st.cache_data(show_spinner='Fitting tree models…')
+    def fit_models(Xtr,Xva,yt,yv,classification,seed,depth,criterion,B,m,boost_depth,boost_B,rate):
+        Tree = DecisionTreeClassifier if classification else DecisionTreeRegressor
+        Forest = RandomForestClassifier if classification else RandomForestRegressor
+        Boost = GradientBoostingClassifier if classification else GradientBoostingRegressor
+        loss = (lambda a,b: 1-accuracy_score(a,b)) if classification else mean_squared_error
+        small = Tree(max_depth=depth,criterion=criterion,random_state=seed).fit(Xtr,yt)
+        large = Tree(criterion=criterion,random_state=seed).fit(Xtr,yt)
+        rows=[]; candidates=[]
+        for a in np.unique(np.maximum(0,large.cost_complexity_pruning_path(Xtr,yt).ccp_alphas)):
+            model=Tree(criterion=criterion,ccp_alpha=a,random_state=seed).fit(Xtr,yt)
+            candidates.append(model); rows.append((a,model.get_n_leaves(),loss(yt,model.predict(Xtr)),loss(yv,model.predict(Xva))))
+        pruning=pd.DataFrame(rows,columns=['Alpha','Leaves','Training error','Validation error'])
+        best=pruning.sort_values(['Validation error','Leaves','Alpha']).index[0]
+        models={'Shallow tree':small,'Pruned tree':candidates[best]}
+        rfrows=[]; forests={}
+        for k in sorted(set([m,min(3,Xtr.shape[1]),min(6,Xtr.shape[1]),Xtr.shape[1]])):
+            f=Forest(n_estimators=B,max_features=k,bootstrap=True,oob_score=True,random_state=seed,n_jobs=-1).fit(Xtr,yt)
+            forests[k]=f
+            oob=1-f.oob_score_ if classification else mean_squared_error(yt,f.oob_prediction_)
+            rfrows.append((k,oob,loss(yv,f.predict(Xva))))
+        rf=pd.DataFrame(rfrows,columns=['m','OOB error','Validation error'])
+        models['Bagging']=forests[Xtr.shape[1]]
+        models['Random forest']=forests[m if classification else int(rf.loc[rf['Validation error'].idxmin(),'m'])]
+        curves={}; br=[]
+        for r in ([rate] if classification else sorted(set([.03,rate]))):
+            b=Boost(n_estimators=boost_B,learning_rate=r,max_depth=boost_depth,random_state=seed).fit(Xtr,yt)
+            train=[loss(yt,z) for z in b.staged_predict(Xtr)]; val=[loss(yv,z) for z in b.staged_predict(Xva)]
+            curves[r]=pd.DataFrame({'Training':train,'Validation':val},index=range(1,boost_B+1))
+            n=boost_B if classification else int(np.argmin(val))+1
+            br.append((r,n,val[n-1]))
+        bt=pd.DataFrame(br,columns=['Learning rate','Trees','Validation error']); chosen=bt.loc[bt['Validation error'].idxmin()]
+        models['Boosting']=Boost(n_estimators=int(chosen.Trees),learning_rate=float(chosen['Learning rate']),max_depth=boost_depth,random_state=seed).fit(Xtr,yt)
+        return models,pruning,rf,bt,curves
+    try:
+        models,pruning,rf,bt,curves=fit_models(Xtr,Xva,yt,yv,classification,seed,depth,criterion,B,m,boost_depth,boost_B,rate)
+    except ValueError as e:
+        st.error(str(e)); return
+    st.subheader('Cost-complexity pruning'); st.dataframe(pruning); st.line_chart(pruning.sort_values('Leaves').set_index('Leaves')[['Training error','Validation error']])
+    st.subheader('Forest comparison'); st.dataframe(rf)
+    st.subheader('Boosting validation curves'); st.dataframe(bt)
+    for r,curve in curves.items():
+        st.write('Learning rate:',r); st.line_chart(curve)
+    def evaluate(model,X,y,t=.5):
+        if not classification:
+            pred=model.predict(X); mse=mean_squared_error(y,pred)
+            return {'MSE':mse,'RMSE':np.sqrt(mse),'MAE':mean_absolute_error(y,pred),'R²':r2_score(y,pred)}
+        prob=model.predict_proba(X)[:,list(model.classes_).index(positive)]
+        neg=next(c for c in model.classes_ if c!=positive)
+        pred=np.where(prob>t,positive,neg); tn,fp,fn,tp=confusion_matrix(y,pred,labels=[neg,positive]).ravel()
+        return {'Accuracy':accuracy_score(y,pred),'Sensitivity':tp/max(1,tp+fn),'Specificity':tn/max(1,tn+fp),'Precision':tp/max(1,tp+fp),'AUC':roc_auc_score(y==positive,prob),'Log loss':log_loss(y,model.predict_proba(X),labels=model.classes_),'TN':tn,'FP':fp,'FN':fn,'TP':tp}
+    st.subheader('Validation model comparison')
+    rows=[dict(Method=name,**({'Threshold':t} if classification else {}),**evaluate(model,Xva,yv,t)) for name,model in models.items() for t in ([.3,.5,.7] if classification else [.5])]
+    table=pd.DataFrame(rows); st.dataframe(table)
+    st.download_button('Download validation results',table.to_csv(index=False),'tree_validation.csv')
+    if classification:
+        fig,ax=plt.subplots()
+        for name,model in models.items():
+            prob=model.predict_proba(Xva)[:,list(model.classes_).index(positive)]; fpr,tpr,_=roc_curve(yv==positive,prob); ax.plot(fpr,tpr,label=name)
+        ax.plot([0,1],[0,1],'--'); ax.set(xlabel='False-positive rate',ylabel='Sensitivity'); ax.legend(); st.pyplot(fig); plt.close(fig)
+        best=table.sort_values(['AUC','Accuracy','Threshold'],ascending=[False,False,True]).iloc[0]
+        st.write('Always-majority validation accuracy:',accuracy_score(yv,np.repeat(yt.mode().iloc[0],len(yv))))
+    else:
+        best=table.sort_values('MSE').iloc[0]; st.write('Mean-only validation RMSE:',np.sqrt(mean_squared_error(yv,np.repeat(yt.mean(),len(yv)))))
+    name=st.selectbox('Inspect / select final model',list(models),index=list(models).index(best.Method),key='tree_final')
+    model=models[name]
+    threshold=st.slider('Positive probability threshold',0.,1.,float(best.Threshold),.01,key='tree_threshold') if classification else .5
+    metrics=evaluate(model,Xva,yv,threshold); st.write(metrics)
+    if classification: st.dataframe(pd.DataFrame([[metrics['TN'],metrics['FP']],[metrics['FN'],metrics['TP']]],index=['Actual negative','Actual positive'],columns=['Predicted negative','Predicted positive']))
+    st.write('Model settings:',model.get_params())
+    importance=pd.Series(model.feature_importances_,index=Xtr.columns).sort_values(ascending=False); st.bar_chart(importance); st.dataframe(importance.rename('Importance'))
+    tree=models[st.radio('Tree to visualize',['Shallow tree','Pruned tree'],key='tree_view')]
+    fig,ax=plt.subplots(figsize=(15,7)); plot_tree(tree,feature_names=list(Xtr.columns),class_names=list(tree.classes_) if classification else None,filled=True,rounded=True,max_depth=4,fontsize=8,ax=ax); st.pyplot(fig); plt.close(fig)
+    st.code(export_text(tree,feature_names=list(Xtr.columns),max_depth=20))
+    i=int(st.number_input('Validation observation (position)',0,len(Xva)-1,0,key='tree_obs')); obs=Xva.iloc[[i]]; leaf=tree.apply(obs)[0]; mask=tree.apply(Xtr)==leaf
+    path=tree.decision_path(obs).indices; rules=[]
+    for node in path:
+        f=tree.tree_.feature[node]
+        if f>=0:
+            cut=tree.tree_.threshold[node]; v=obs.iloc[0,f]; rules.append(f'{Xtr.columns[f]} = {v:g} {"<=" if v<=cut else ">"} {cut:g}')
+    st.write('Observation path:',rules,'Leaf:',int(leaf),'Training observations:',int(mask.sum()))
+    st.write('Leaf class counts and probabilities:' if classification else 'Leaf training mean:',pd.DataFrame({'Count':yt[mask].value_counts(),'Probability':yt[mask].value_counts(normalize=True)}) if classification else float(yt[mask].mean()))
+    st.write('Tree prediction:',tree.predict(obs)[0],'Actual:',yv.iloc[i])
+    if st.button('Evaluate selected model on final test set',key='tree_test'):
+        st.subheader('Final test results'); st.write(evaluate(model,Xte,ys,threshold))
+
+
 #set page settings
 st.set_page_config(page_title="Regression Explorer", layout="centered")
-analysis_type = st.selectbox("Analysis type", ["Regression", "Classification", "Explore training data"])
+analysis_type = st.selectbox("Analysis type", ["Regression", "Classification", "Explore training data", "Tree-based algorithms"])
+if analysis_type == "Tree-based algorithms":
+    tree_workflow()
+    st.stop()
 if analysis_type == "Explore training data":
     explore_exam()
     st.stop()
@@ -279,6 +453,11 @@ if analysis_type == "Regression":
         st.stop()
     #reads csv file from the uploaded file
     data = pd.read_csv(file)
+    targets = exam_targets(data)
+    if exam_data(data):
+        tr, va, te = shared_split(data, 1, targets[1])
+        data = data.loc[tr].copy()
+        st.info("Exam dataset: this exploratory regression page uses training rows only. Use Feature Selection and Regularization for held-out evaluation.")
     #Add subhead
     st.subheader("Data overview")
     #Display text
@@ -300,9 +479,9 @@ if analysis_type == "Regression":
         st.stop()
 
     #Drop down for user to select a response variable
-    response = st.selectbox("Response variable", numeric)
+    response = st.selectbox("Response variable", numeric, index=numeric.index(targets[0]) if targets else 0)
     #List of candidate predictors, excluding the response variable
-    candidates = [c for c in data.columns if c != response]
+    candidates = [c for c in data.columns if c != response and c not in targets]
     #Drop down for the user to select multiple predictors
     predictors = st.multiselect("Predictor variables", candidates)
     #Identify predictors that are not numeric
@@ -1122,9 +1301,9 @@ else:
             st.warning("A binary response is required.")
             st.stop()
         exam=exam_data(data)
-        response = st.selectbox("Response variable", responses,index=responses.index("HighDemand") if exam else 0)
+        response = st.selectbox("Response variable", responses,index=responses.index(exam_targets(data)[1]) if exam else 0)
         positive = st.selectbox("Positive class", sorted(data[response].dropna().astype(str).unique()), index=1)
-        predictors = st.multiselect("Numerical predictors", [c for c in data.select_dtypes(include=np.number).columns if c != response and (not exam or c not in ["DailyRides","HighDemand"])])
+        predictors = st.multiselect("Numerical predictors", [c for c in data.select_dtypes(include=np.number).columns if c != response and (not exam or c not in exam_targets(data))])
         divisor = st.number_input("Divide predictors by (use 1000 for Default dollars)", min_value=0.000001, value=1.0)
         seed = st.number_input("Random state", min_value=0, value=1 if exam else 7, step=1, disabled=exam)
         if not predictors:
@@ -1137,7 +1316,7 @@ else:
             st.stop()
         negative = next(c for c in y.unique() if c != positive)
         try:
-            tr,va,te=shared_split(data if exam else clean,int(seed),"HighDemand" if exam else response)
+            tr,va,te=shared_split(data if exam else clean,int(seed),exam_targets(data)[1] if exam else response)
             Xtr,Xval,Xtest=[X.loc[idx] for idx in (tr,va,te)]
             ytr,yval,ytest=[y.loc[idx] for idx in (tr,va,te)]
         except ValueError as e:
@@ -1173,7 +1352,7 @@ else:
             pred = np.where(p>t,positive,negative)
             tn,fp,fn,tp = confusion_matrix(actual,pred,labels=[negative,positive]).ravel()
             return {"Method":name,"Threshold":t,"TN":tn,"FP":fp,"FN":fn,"TP":tp,"Accuracy":(tn+tp)/len(actual),"Error":(fp+fn)/len(actual),"Sensitivity":tp/(tp+fn),"Specificity":tn/(tn+fp),"FPR":fp/(tn+fp),"Precision":tp/(tp+fp) if tp+fp else np.nan}
-        majority = "No" if exam else ytr.mode().iloc[0]
+        majority = ytr.mode().iloc[0]
         st.write("Majority-class benchmark:")
         st.dataframe(pd.DataFrame([metrics("Always "+majority,.5,yval,np.full(len(yval),float(majority==positive)))]))
         candidates = {}
@@ -1321,7 +1500,7 @@ else:
         st.stop()
     response = st.selectbox("Response variable", responses)
     st.dataframe(data[response].value_counts())
-    numeric = [c for c in data.select_dtypes(include=np.number).columns if c != response]
+    numeric = [c for c in data.select_dtypes(include=np.number).columns if c != response and c not in exam_targets(data)]
     predictors = st.multiselect("Predictor variables", numeric)
     algorithm = st.selectbox("Classification algorithm", ["Logistic regression", "LDA"])
     positive = st.selectbox("Positive class", sorted(data[response].dropna().astype(str).unique()))
